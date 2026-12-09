@@ -1,29 +1,37 @@
 """
-Clean student model for distillation.
+Clean student model.
 
 Goal:
 - small Llama-like causal LM
 - compatible with Llama-2 tokenizer / vocab
 - simple, stable architecture
-- no experimental PQ / spectral / noise / extra losses
+
+Default (layer_types=None): every layer is GQA attention + RMSNorm + SwiGLU MLP
+with RoPE (theta=10000; geometric spectrum).
+
+Experimental opt-in layer types via StudentConfig.layer_types:
+- "spectral": SpectralGLUv3 (frequency-domain mixing; low-pass init via
+  spectral_lowpass_init_v3, tau=StudentConfig.spectral_tau)
+- "conv": CausalConvGLU (depthwise causal conv, kernel_size=4)
 
 Default target setup:
 - 8 layers
 - hidden_size=768
 - vocab_size=32000
-
-This file is intentionally minimal so you can focus on distillation.
 """
 
 from __future__ import annotations
 
 import math
+import warnings
 from dataclasses import dataclass
-from typing import Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Optional, Sequence, Union
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+from cp_head import CopyPasteHead, copy_target_prob
 
 
 # -----------------------------------------------------------------------------
@@ -41,7 +49,7 @@ class StudentConfig:
     num_key_value_heads: int = 4
     max_position_embeddings: int = 2048
     rope_theta: float = 10000.0
-    rope_spectrum: str = "zeta"
+    rope_spectrum: str = "geometric"
     rms_norm_eps: float = 1e-5
     hidden_act: str = "silu"
     tie_word_embeddings: bool = False
@@ -50,11 +58,114 @@ class StudentConfig:
     # Optional: mix layer types to preserve the useful conv/spectral inductive bias.
     # Supported: "attention", "spectral", "conv"
     layer_types: Optional[Sequence[str]] = None
+    # Tau pro defaultni low-pass init spektralnich bloku (spectral_lowpass_init_v3).
+    # Skalar = stejny tau pro vsechny spectral vrstvy; sekvence o delce
+    # num_hidden_layers = per-layer hodnoty (pro nespectral vrstvy se ignoruje);
+    # sekvence o delce poctu spectral vrstev = per-spectral poradi (napr. "8,12"
+    # pri dvou spectral vrstvach).
+    spectral_tau: Union[float, Sequence[float]] = 8.0
+    # CPLM: <copy> token = rozsireny vocab V+1 (posledni sloupec), copy hlava pointeruje na pozice.
+    use_copy_paste: bool = False
+    copy_head_dim: Optional[int] = None
+
+    def _num_spectral(self) -> int:
+        if self.layer_types is None:
+            return 0
+        return sum(1 for lt in self.layer_types if lt == "spectral")
+
+    def __post_init__(self):
+        st = self.spectral_tau
+        if isinstance(st, str):
+            raise ValueError(f"spectral_tau must be a number or sequence of numbers, got string {st!r}")
+        if isinstance(st, (int, float)):
+            if float(st) <= 0:
+                raise ValueError(f"spectral_tau must be > 0, got {st!r}")
+            return
+        seq = list(st)
+        n_spec = self._num_spectral()
+        allowed = {1, self.num_hidden_layers}
+        if n_spec > 0:
+            allowed.add(n_spec)
+        if len(seq) not in allowed:
+            raise ValueError(
+                f"spectral_tau sequence length must be 1, num_hidden_layers ({self.num_hidden_layers})"
+                + (f" or num spectral ({n_spec})" if n_spec > 0 else "")
+                + f", got {len(seq)}"
+            )
+        for v in seq:
+            if float(v) <= 0:
+                raise ValueError(f"spectral_tau values must be > 0, got {st!r}")
+
+    def spectral_tau_for_layer(self, layer_idx: int) -> float:
+        """Vrat tau_init pro vrstvu layer_idx (skalar = broadcast; kratka forma v poradi spectral vrstev)."""
+        st = self.spectral_tau
+        if isinstance(st, (int, float)):
+            return float(st)
+        seq = list(st)
+        if len(seq) == 1:
+            return float(seq[0])
+        if len(seq) == self.num_hidden_layers:
+            return float(seq[layer_idx])
+        # kratka forma: len == num_spectral (a != num_hidden_layers)
+        lt = list(self.layer_types) if self.layer_types is not None else ["attention"] * self.num_hidden_layers
+        spec_idx = sum(1 for j in range(layer_idx + 1) if lt[j] == "spectral") - 1
+        return float(seq[spec_idx])
 
     @property
     def head_dim(self) -> int:
         assert self.hidden_size % self.num_attention_heads == 0, "hidden_size must be divisible by num_attention_heads"
-        return self.hidden_size // self.num_attention_heads
+        head_dim = self.hidden_size // self.num_attention_heads
+        assert head_dim % 2 == 0, f"head_dim must be even for RoPE, got head_dim={head_dim} (hidden_size={self.hidden_size}, num_attention_heads={self.num_attention_heads})"
+        return head_dim
+
+
+@dataclass
+class CausalLMOutput:
+    """Output kompatibilni s HF (CausalLMOutput) i se starym dict API.
+
+    Podporuje oba zpusoby:
+      out = model(ids)["logits"]  # stare dict API (inference.py, train_ce_phase2.py)
+      out = model(ids).logits     # HF Trainer / generate
+      out.loss / out["loss"]      # v obou pripadech
+    """
+
+    logits: Optional[torch.Tensor] = None
+    loss: Optional[torch.Tensor] = None
+    hidden_states: Optional[Sequence[torch.Tensor]] = None
+    final_hidden: Optional[torch.Tensor] = None
+
+    def __getitem__(self, name: str) -> Any:
+        if name == "logits":
+            return self.logits
+        if name == "loss":
+            return self.loss
+        if name == "hidden_states":
+            return self.hidden_states
+        if name == "final_hidden":
+            return self.final_hidden
+        if name == "past_key_values":  # HF-ly kompatibilita, KV-cache neni implementovan
+            return None
+        raise KeyError(name)
+
+    def get(self, name: str, default: Any = None) -> Any:
+        try:
+            return self[name]
+        except KeyError:
+            return default
+
+    def __contains__(self, name: str) -> bool:
+        return name in ("logits", "loss", "hidden_states", "final_hidden", "past_key_values")
+
+    def keys(self):
+        out = ["logits", "loss"]
+        if self.hidden_states is not None:
+            out.append("hidden_states")
+        if self.final_hidden is not None:
+            out.append("final_hidden")
+        return out
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {k: self[k] for k in self.keys()}
 
 
 # -----------------------------------------------------------------------------
@@ -68,27 +179,13 @@ def _rotate_half(x: torch.Tensor) -> torch.Tensor:
     return torch.cat((-x2, x1), dim=-1)
 
 
-RIEMANN_ZEROS = (
-    14.134725, 21.022040, 25.010858, 30.424876, 32.935062, 37.586178, 40.918719, 43.327073,
-    48.005151, 49.773832, 52.970321, 56.446248, 59.347044, 60.831779, 65.112544, 67.079811,
-    69.546402, 72.067158, 75.704690, 77.144840, 79.337437, 82.910380, 84.735493, 87.425275,
-    88.809111, 92.491899, 94.651344, 95.870634, 98.831194, 101.317851, 103.725538, 105.446623,
-    107.168611, 111.029536, 111.874659, 114.320221, 116.226680, 118.790313, 121.370125, 122.946829,
-    124.256819, 127.516684, 129.578704, 131.087688, 133.496737, 134.756509, 138.116042, 139.736208,
-    141.123707, 143.111846, 146.000982, 147.422765, 150.053533, 150.925257, 153.024693, 156.112909,
-    157.597565, 158.849988, 161.188264, 163.030708, 165.537069, 167.184439, 169.094515, 169.911979,
-)
-
-
-def compute_inv_freq(head_dim: int, theta_base: float = 10000.0, spectrum: str = "zeta") -> torch.Tensor:
+def compute_inv_freq(head_dim: int, theta_base: float = 10000.0, spectrum: str = "geometric") -> torch.Tensor:
+    assert head_dim % 2 == 0, f"head_dim must be even for RoPE, got head_dim={head_dim}"
+    if spectrum != "geometric":
+        raise ValueError(f"only 'geometric' RoPE spectrum is supported, got spectrum={spectrum!r}")
     n_freq = head_dim // 2
     i = torch.arange(0, head_dim, 2, dtype=torch.float32)[:n_freq]
-    geometric = 1.0 / (theta_base ** (i / head_dim))
-    if spectrum == "geometric":
-        return geometric
-    src = torch.tensor(RIEMANN_ZEROS[:n_freq], dtype=torch.float32)
-    src = (src - src.min()) / (src.max() - src.min())
-    return src * (geometric.max() - geometric.min()) + geometric.min()
+    return 1.0 / (theta_base ** (i / head_dim))
 
 
 def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
@@ -97,19 +194,49 @@ def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.T
 
 
 class RotaryEmbedding(nn.Module):
-    def __init__(self, dim: int, max_position_embeddings: int = 2048, theta: float = 10000.0, spectrum: str = "zeta"):
+    def __init__(self, dim: int, max_position_embeddings: int = 2048, theta: float = 10000.0, spectrum: str = "geometric"):
         super().__init__()
         inv_freq = compute_inv_freq(dim, theta, spectrum)
         self.register_buffer("inv_freq", inv_freq, persistent=False)
         self.max_position_embeddings = max_position_embeddings
 
-    def forward(self, seq_len: int, device: torch.device, dtype: torch.dtype):
-        t = torch.arange(seq_len, device=device, dtype=torch.float32)
-        freqs = torch.einsum("i,j->ij", t, self.inv_freq)
-        emb = torch.cat([freqs, freqs], dim=-1)
-        cos = emb.cos()[None, None, :, :].to(dtype)
-        sin = emb.sin()[None, None, :, :].to(dtype)
-        return cos, sin
+    def forward(
+        self,
+        seq_len: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        position_ids: Optional[torch.Tensor] = None,
+    ):
+        assert seq_len <= self.max_position_embeddings, (
+            f"seq_len={seq_len} exceeds max_position_embeddings={self.max_position_embeddings}; "
+            "RoPE by extrapoloval mimo trenovanou delku a potichu degradoval. "
+            "Zkrat sekvenci, resp. zvys max_position_embeddings."
+        )
+        if position_ids is not None and position_ids.numel() > 0:
+            max_pos = int(position_ids.max().item())
+            assert max_pos < self.max_position_embeddings, (
+                f"max(position_ids)={max_pos} >= max_position_embeddings={self.max_position_embeddings}; "
+                "RoPE by extrapoloval mimo trenovanou delku a potichu degradoval."
+            )
+        if position_ids is None:
+            t = torch.arange(seq_len, device=device, dtype=torch.float32)
+            freqs = torch.einsum("i,j->ij", t, self.inv_freq)
+            emb = torch.cat([freqs, freqs], dim=-1)
+            cos = emb.cos()[None, None, :, :].to(dtype)
+            sin = emb.sin()[None, None, :, :].to(dtype)
+            return cos, sin
+        # position_ids: [T] nebo [B, T] (napr. pri left-paddingu kazdy riadek jinak)
+        pos = position_ids.to(device=device, dtype=torch.float32)
+        if pos.dim() == 1:
+            freqs = torch.einsum("i,j->ij", pos, self.inv_freq)
+            emb = torch.cat([freqs, freqs], dim=-1)
+            return emb.cos()[None, None, :, :].to(dtype), emb.sin()[None, None, :, :].to(dtype)
+        if pos.dim() == 2:
+            # [B, T] -> [B, T, D] -> [B, 1, T, D], pripadne per-batch RoPE
+            freqs = torch.einsum("bt,j->btj", pos, self.inv_freq)
+            emb = torch.cat([freqs, freqs], dim=-1)  # [B, T, D]
+            return emb.cos()[:, None, :, :].to(dtype), emb.sin()[:, None, :, :].to(dtype)
+        raise ValueError(f"position_ids must be 1D or 2D, got shape={tuple(position_ids.shape)}")
 
 
 class RMSNorm(nn.Module):
@@ -231,7 +358,13 @@ class GQAAttention(nn.Module):
         self.v_proj = nn.Linear(cfg.hidden_size, self.num_kv_heads * self.head_dim, bias=False, dtype=cfg.dtype)
         self.o_proj = nn.Linear(cfg.hidden_size, cfg.hidden_size, bias=False, dtype=cfg.dtype)
 
-    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        attention_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         bsz, seq_len, _ = x.shape
 
         q = self.q_proj(x)
@@ -245,11 +378,34 @@ class GQAAttention(nn.Module):
         q = apply_rope(q, cos, sin)
         k = apply_rope(k, cos, sin)
 
-        if self.num_groups > 1:
-            k = k.repeat_interleave(self.num_groups, dim=1)
-            v = v.repeat_interleave(self.num_groups, dim=1)
-
-        attn_out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        if attention_mask is None:
+            attn_out = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+        else:
+            # attention_mask: [B, T] (HF) s 1=valid, 0=pad. Sloucime causal + pad masku.
+            # SDPA neumoznuje soucasne is_causal=True a attn_mask, proto plny float mask.
+            am = attention_mask.to(device=x.device)
+            if am.dim() == 1:  # [T] -> sdilena pro cely batch
+                am = am.unsqueeze(0).expand(bsz, seq_len)
+            elif am.dim() == 3 and am.shape[1] == 1:  # [B, 1, T]
+                am = am[:, 0, :]
+            if am.shape != (bsz, seq_len):
+                raise ValueError(
+                    f"attention_mask shape {tuple(attention_mask.shape)} incompatible s input {bsz}x{seq_len}"
+                )
+            causal = torch.triu(
+                torch.ones(seq_len, seq_len, dtype=torch.bool, device=x.device), diagonal=1
+            )  # True = budoucnost -> zakazat
+            key_pad = (am == 0)[:, None, None, :]  # [B, 1, 1, T]
+            disallow = causal[None, None, :, :] | key_pad  # [B, 1, T, T]
+            # -1e4 misto -inf, aby radky pad-query nedavly NaN (fce izolovane na pad-pozicich)
+            attn_mask = torch.where(
+                disallow,
+                torch.full((), -1e4, dtype=x.dtype, device=x.device),
+                torch.zeros((), dtype=x.dtype, device=x.device),
+            )
+            attn_out = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=attn_mask, is_causal=False, enable_gqa=True
+            )
         attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, self.hidden_size)
         return self.o_proj(attn_out)
 
@@ -270,11 +426,19 @@ class MixedDecoderBlock(nn.Module):
             raise ValueError(f"unknown layer_type: {layer_type}")
         self.mlp = MLP(cfg)
 
-    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        attention_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         h = self.attn_norm(x)
         if self.layer_type == "attention":
-            mix_out = self.mix(h, cos, sin)
+            mix_out = self.mix(h, cos, sin, attention_mask=attention_mask)
         else:
+            # conv/spectral jsou kauzalni konvoluce bez masky - pad-drzba je resena
+            # nulovanim pad-hidden-states v StudentCausalLM, proto se maska neprepocitava.
             mix_out = self.mix(h)
         x = x + mix_out
         x = x + self.mlp(self.ffn_norm(x))
@@ -291,13 +455,28 @@ class StudentCausalLM(nn.Module):
         self.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.hidden_size, dtype=cfg.dtype)
         self.blocks = nn.ModuleList([MixedDecoderBlock(cfg, lt) for lt in layer_types])
         self.final_norm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
-        self.lm_head = nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False, dtype=cfg.dtype)
+        out_vocab = cfg.vocab_size + int(bool(cfg.use_copy_paste))
+        self.lm_head = nn.Linear(cfg.hidden_size, out_vocab, bias=False, dtype=cfg.dtype)
+        self.cp_head = (
+            CopyPasteHead(cfg.hidden_size, head_dim=cfg.copy_head_dim, dtype=cfg.dtype)
+            if cfg.use_copy_paste else None
+        )
         self.rotary = RotaryEmbedding(cfg.head_dim, cfg.max_position_embeddings, cfg.rope_theta, cfg.rope_spectrum)
 
         if cfg.tie_word_embeddings:
+            if cfg.use_copy_paste:
+                raise ValueError("tie_word_embeddings with use_copy_paste is unsupported (<copy> is output-only, no input embedding)")
             self.lm_head.weight = self.embed_tokens.weight
 
         self.apply(self._init_weights)
+
+        # Defaultni low-pass init spektralnich bloku, aby model byl pouzitelny
+        # samostatne bez volajici-strany (drive bylo nutne rucne volat
+        # spectral_lowpass_init_v3, jinak kernel degradoval na deltu).
+        # spectral_tau je bud skalar, nebo per-layer sekvence (viz StudentConfig).
+        for i, blk in enumerate(self.blocks):
+            if getattr(blk, "layer_type", None) == "spectral":
+                spectral_lowpass_init_v3(blk.mix, tau=cfg.spectral_tau_for_layer(i))
 
     def _init_weights(self, module: nn.Module):
         if isinstance(module, nn.Linear):
@@ -305,98 +484,159 @@ class StudentCausalLM(nn.Module):
         elif isinstance(module, nn.Embedding):
             nn.init.normal_(module.weight, mean=0.0, std=self.cfg.initializer_range)
 
+    # Znamenateli pro HF Trainer / generate, ktere predavaji **kwargs do forwardu
+    # a nejsou pro tento model relevantni (chybi KV-cache). Ticho OK, zbytek waarschne.
+    _HF_IGNORED_KWARGS = frozenset(
+        {
+            "num_items_in_batch",
+            "use_cache",
+            "past_key_values",
+            "cache_position",
+            "cache_kwargs",
+            "is_causal",
+            "output_attentions",
+            "slice_indices",
+        }
+    )
+
     def forward(
         self,
-        input_ids: torch.Tensor,
+        input_ids: Optional[torch.Tensor] = None,
+        attention_mask: Optional[torch.Tensor] = None,
+        position_ids: Optional[torch.Tensor] = None,
         labels: Optional[torch.Tensor] = None,
         return_hidden_states: bool = False,
         return_final_hidden: bool = False,
-    ):
-        x = self.embed_tokens(input_ids)
-        cos, sin = self.rotary(x.shape[1], x.device, x.dtype)
+        num_logits_to_keep: Optional[int] = None,
+        **kwargs,
+    ) -> CausalLMOutput:
+        """HF-kompatibilni forward.
 
-        hidden_states = [] if return_hidden_states else None
+        Dulezita konvence pro ``labels`` (vs. ``train_ce_phase2.py``):
+
+        - ``labels`` zde = HF-styl: STEJNEHO tvaru jako ``input_ids``, pad se znacuje
+          ``-100``. Model si interne posune: ``loss = CE(logits[:,:-1], labels[:,1:])``.
+        - V ``train_ce_phase2.py`` se naopak ``sample_batch`` vraci predposunute
+          ``y = src[s+1:...]`` a loss se pocita MIMO modelu:
+          ``CE(logits.reshape(-1,V), y.reshape(-1))`` bez shiftu.
+        - Do ``student(..., labels=...)`` tedy NEpatrij predposunute cile - vznikne
+          dvojity shift. Preposunute cile pouzivej jen pro externi CE jako dnes.
+
+        Args:
+            input_ids: ``[B, T]`` long.
+            attention_mask: ``[B, T]`` 1=valid, 0=pad (HF). ``None`` = bez paddingu,
+                tj. irelevantni pro packovane toky. Resi se v attention + nulovani
+                pad-hidden-states, aby pad neprotekl pres conv/spectral.
+            position_ids: ``[T]`` nebo ``[B, T]``, pre-RoPE pozice (left-padding).
+            labels: HF-styl, pre-shift, ``-100`` = ignore.
+            num_logits_to_keep: pokud zadano, vraci jen poslednich N logitu
+                (s ``labels`` se loss pocita z plnych logitu, oriznuti je az pro return).
+
+        Vraci ``CausalLMOutput`` (podporuje ``.logits``/``.loss`` i ``["logits"]``).
+        """
+        # --- HF aliasy / ignorovane kwargs (Trainer / generate) -------------------
+        if "logits_to_keep" in kwargs and num_logits_to_keep is None:
+            num_logits_to_keep = kwargs.pop("logits_to_keep")
+        if "output_hidden_states" in kwargs:
+            return_hidden_states = return_hidden_states or bool(kwargs.pop("output_hidden_states"))
+        # num_items_in_batch z novych Traineru: loss = sum_CE / num_items ( viz nize )
+        num_items_in_batch = kwargs.pop("num_items_in_batch", None)
+        for k in list(kwargs):
+            if k in self._HF_IGNORED_KWARGS:
+                kwargs.pop(k)
+        if kwargs:
+            warnings.warn(
+                f"StudentCausalLM.forward: ignoruji nezname kwargs: {sorted(kwargs)}",
+                stacklevel=2,
+            )
+
+        if input_ids is None:
+            raise ValueError(
+                "StudentCausalLM.forward pozaduje input_ids; KV-cache/generace "
+                "bez input_ids neni implementovana."
+            )
+        if labels is not None and input_ids.shape[1] < 2:
+            raise ValueError(
+                f"cross-entropy loss vyzaduje seq_len >= 2, got seq_len={input_ids.shape[1]}; "
+                "logits[:, :-1] vs labels[:, 1:] by byla prazdna -> NaN loss"
+            )
+
+        x = self.embed_tokens(input_ids)
+        # Normalizuj masku pro nulovani pad-hidden-states (rozmer [B, T])
+        pad_mask_2d: Optional[torch.Tensor] = None
+        if attention_mask is not None:
+            am = attention_mask.to(device=x.device)
+            if am.dim() == 1:
+                am = am.unsqueeze(0).expand(x.shape[0], x.shape[1])
+            elif am.dim() == 3 and am.shape[1] == 1:
+                am = am[:, 0, :]
+            if am.shape != (x.shape[0], x.shape[1]):
+                raise ValueError(
+                    f"attention_mask shape {tuple(attention_mask.shape)} incompatible s input {tuple(input_ids.shape)}"
+                )
+            pad_mask_2d = am
+            x = x * am.unsqueeze(-1).to(dtype=x.dtype)
+
+        cos, sin = self.rotary(x.shape[1], x.device, x.dtype, position_ids=position_ids)
+
+        hidden_states: list[torch.Tensor] | None = [] if return_hidden_states else None
         for blk in self.blocks:
-            x = blk(x, cos, sin)
+            x = blk(x, cos, sin, attention_mask=attention_mask)
+            if pad_mask_2d is not None:
+                x = x * pad_mask_2d.unsqueeze(-1).to(dtype=x.dtype)
             if return_hidden_states:
                 hidden_states.append(x)
 
-        x = self.final_norm(x)
-        logits = self.lm_head(x)
+        x_final = self.final_norm(x)
 
-        loss = None
+        # Logits: pro loss potrebujeme plne, pro return muzeme oriznout.
+        # S CP hlavou ma logits_full sirku V+1 (posledni sloupec = <copy>).
         if labels is not None:
-            loss = F.cross_entropy(logits[:, :-1].contiguous().view(-1, logits.size(-1)), labels[:, 1:].contiguous().view(-1))
+            logits_full = self.lm_head(x_final)
+            if self.cp_head is not None:
+                h_shift = x_final[:, :-1]
+                in_shift = input_ids[:, :-1]
+                logits_shift = logits_full[:, :-1]
+                tgt = labels[:, 1:]
+                kpm = None
+                if pad_mask_2d is not None:
+                    kpm = (pad_mask_2d[:, :-1] == 0).to(device=x.device)
+                p_target, _, _ = copy_target_prob(
+                    h_shift, in_shift, tgt, logits_shift, self.cp_head, key_padding_mask=kpm
+                )
+                valid = tgt != -100
+                if valid.sum() == 0:
+                    loss = (p_target * 0.0).sum() * 0.0
+                else:
+                    nll = -torch.log(p_target)[valid]
+                    if num_items_in_batch is not None and float(num_items_in_batch) > 0:
+                        loss = nll.sum() / float(num_items_in_batch)
+                    else:
+                        loss = nll.mean()
+            else:
+                log_cs = logits_full[:, :-1].contiguous().view(-1, logits_full.size(-1))
+                tgt = labels[:, 1:].contiguous().view(-1)
+                if num_items_in_batch is not None and float(num_items_in_batch) > 0:
+                    loss = F.cross_entropy(log_cs, tgt, reduction="sum") / float(num_items_in_batch)
+                else:
+                    loss = F.cross_entropy(log_cs, tgt)
+            if num_logits_to_keep is not None and num_logits_to_keep != 0 and num_logits_to_keep != x_final.shape[1]:
+                logits = logits_full[:, -int(num_logits_to_keep) :]
+            else:
+                logits = logits_full
+        else:
+            loss = None
+            if num_logits_to_keep is not None and num_logits_to_keep != 0:
+                logits = self.lm_head(x_final[:, -int(num_logits_to_keep) :])
+            else:
+                logits = self.lm_head(x_final)
 
-        out = {"logits": logits, "loss": loss}
-        if return_hidden_states:
-            out["hidden_states"] = hidden_states
-        if return_final_hidden:
-            out["final_hidden"] = x
-        return out
-
-
-# -----------------------------------------------------------------------------
-# Distillation losses
-# -----------------------------------------------------------------------------
-
-
-def distill_logits_kl(
-    student_logits: torch.Tensor,
-    teacher_logits: torch.Tensor,
-    temperature: float = 2.0,
-    reduction: str = "batchmean",
-) -> torch.Tensor:
-    """KL(teacher || student) on softened logits."""
-    s = F.log_softmax(student_logits / temperature, dim=-1)
-    t = F.softmax(teacher_logits / temperature, dim=-1)
-    return F.kl_div(s, t, reduction=reduction) * (temperature ** 2)
-
-
-def distill_hidden_mse(
-    student_hidden: torch.Tensor,
-    teacher_hidden: torch.Tensor,
-) -> torch.Tensor:
-    """Simple hidden-state regression. Shapes must match."""
-    return F.mse_loss(student_hidden, teacher_hidden)
-
-
-def layer_map(num_teacher_layers: int, num_student_layers: int) -> List[int]:
-    """Map student layers to teacher layers by uniform spacing."""
-    if num_student_layers <= 1:
-        return [num_teacher_layers - 1]
-    return [round(i * (num_teacher_layers - 1) / (num_student_layers - 1)) for i in range(num_student_layers)]
-
-
-def distillation_loss(
-    student_logits: torch.Tensor,
-    teacher_logits: torch.Tensor,
-    student_hidden: Optional[Sequence[torch.Tensor]] = None,
-    teacher_hidden: Optional[Sequence[torch.Tensor]] = None,
-    alpha_ce: float = 1.0,
-    alpha_kl: float = 1.0,
-    alpha_hidden: float = 0.5,
-    temperature: float = 2.0,
-) -> torch.Tensor:
-    """Convenience multi-term distillation loss.
-
-    - student_logits, teacher_logits: [B, T, V]
-    - student_hidden, teacher_hidden: sequences of [B, T, D] states
-    """
-    loss = student_logits.new_zeros(())
-
-    # KL distillation over next-token distribution
-    loss = loss + alpha_kl * distill_logits_kl(student_logits, teacher_logits, temperature=temperature)
-
-    # Optional hidden-state matching. When dimensions differ, caller should project first.
-    if student_hidden is not None and teacher_hidden is not None:
-        assert len(student_hidden) == len(teacher_hidden), "hidden state sequences must have the same length after mapping"
-        h_loss = 0.0
-        for s_h, t_h in zip(student_hidden, teacher_hidden):
-            h_loss = h_loss + distill_hidden_mse(s_h, t_h)
-        loss = loss + alpha_hidden * (h_loss / max(1, len(student_hidden)))
-
-    return loss
+        return CausalLMOutput(
+            logits=logits,
+            loss=loss,
+            hidden_states=hidden_states,
+            final_hidden=x_final if return_final_hidden else None,
+        )
 
 
 # -----------------------------------------------------------------------------

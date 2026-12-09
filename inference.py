@@ -5,7 +5,7 @@ Použitie:
   python current_student_inference.py "Váš prompt tu"
 
 Predvolene načíta najnovší best checkpoint z:
-  distill_embeding/checkpoints_ce_phase2/
+  checkpoints_ce_8l_tau8-12_cplm_v2/ (v `sampler/`, rovnaký ako --save_dir pri tréningu)
 
 Ak chcete iný checkpoint, upravte `MODEL_PATH` alebo pridajte si vlastný override.
 """
@@ -20,7 +20,8 @@ import torch
 import torch.nn.functional as F
 from transformers import AutoTokenizer
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parent
+
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
@@ -28,7 +29,7 @@ from model_distill_clean import StudentCausalLM, StudentConfig
 
 
 TOKENIZER_NAME = "NousResearch/Llama-2-7b-hf"
-CHECKPOINT_DIR = ROOT / "checkpoints_ce_phase2"
+CHECKPOINT_DIR = ROOT / "checkpoints_ce_8l_tau8-12_cplm_v2"
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 REPETITION_PENALTY = 1.2
 TEMPERATURE = 0.2
@@ -105,6 +106,36 @@ def generate(
     with torch.inference_mode():
         for _ in range(max_new_tokens):
             x = torch.tensor([generated], dtype=torch.long, device=device)
+            if getattr(model, "cp_head", None) is not None:
+                out = model(x, return_final_hidden=True)
+                h_all = out["final_hidden"][0]  # [T,D]
+                logits_t = out["logits"][0, -1].float()  # [V+1]
+                p = model.cp_head.mixture_distribution(
+                    h_all[-1], logits_t, model.cfg.vocab_size, past_token_ids=x[0], h_hist=h_all
+                )  # [V] distribucia
+                # temperature / penalty cez log p
+                logp = torch.log(p.clamp_min(1e-30))
+                if presence_penalty or frequency_penalty:
+                    counts = {}
+                    for token_id in generated:
+                        counts[token_id] = counts.get(token_id, 0) + 1
+                    for token_id, count in counts.items():
+                        if token_id < model.cfg.vocab_size:
+                            logp[token_id] -= float(presence_penalty) + float(frequency_penalty) * float(count)
+                if temperature > 0:
+                    logp = logp / temperature
+                if repetition_penalty and repetition_penalty != 1.0:
+                    for token_id in set(generated):
+                        if token_id < model.cfg.vocab_size:
+                            # delenie pravdepodobnosti repetition penalty (na logp)
+                            logp[token_id] -= torch.log(torch.tensor(float(repetition_penalty)))
+                logp = filter_logits(logp, top_k=top_k, top_p=top_p)
+                probs = F.softmax(logp, dim=-1)
+                next_token = int(torch.multinomial(probs, num_samples=1).item())
+                generated.append(next_token)
+                if next_token == 2:
+                    break
+                continue
             logits = model(x)["logits"][0, -1].float()
 
             if presence_penalty or frequency_penalty:
@@ -144,6 +175,7 @@ def main():
     parser.add_argument("--repetition-penalty", type=float, default=REPETITION_PENALTY)
     parser.add_argument("--presence-penalty", type=float, default=PRESENCE_PENALTY, help="Penalty for tokens seen at least once")
     parser.add_argument("--frequency-penalty", type=float, default=FREQUENCY_PENALTY, help="Penalty per token occurrence")
+    parser.add_argument("--checkpoint", type=str, default=None, help="cesta k checkpointu (inak najnovsi best z CHECKPOINT_DIR)")
     args = parser.parse_args()
 
     prompt = args.prompt
@@ -154,7 +186,12 @@ def main():
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
 
-    ckpt_path = latest_checkpoint(CHECKPOINT_DIR)
+    if args.checkpoint:
+        ckpt_path = Path(args.checkpoint)
+        if not ckpt_path.exists():
+            raise FileNotFoundError(f"Checkpoint nenajdeny: {ckpt_path}")
+    else:
+        ckpt_path = latest_checkpoint(CHECKPOINT_DIR)
     print(f"Načítavam current model z: {ckpt_path}")
     try:
         model, cfg = load_student(ckpt_path, DEVICE)
