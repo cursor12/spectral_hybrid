@@ -283,6 +283,7 @@ class CausalEntityRotary(nn.Module):
         self.proj = nn.Linear(cfg.hidden_size, cfg.head_dim // 2, bias=False)
         nn.init.zeros_(self.proj.weight)
         self._input_ids: Optional[torch.Tensor] = None
+        self.last_z_ent: Optional[torch.Tensor] = None
 
     @property
     def inv_freq(self):
@@ -294,6 +295,10 @@ class CausalEntityRotary(nn.Module):
 
     def set_input(self, input_ids: Optional[torch.Tensor]) -> None:
         self._input_ids = input_ids
+        self.last_z_ent = None
+
+    def get_last_z_ent(self) -> Optional[torch.Tensor]:
+        return self.last_z_ent
 
     def _detect_entities(self, ids: torch.Tensor) -> torch.Tensor:
         safe = ids.clamp(0, self.vocab_size - 1)
@@ -307,6 +312,7 @@ class CausalEntityRotary(nn.Module):
 
     def _causal_entity_angles(self, dtype: torch.dtype) -> Optional[torch.Tensor]:
         if self._input_ids is None or not bool(self.cap_or_dig.any()):
+            self.last_z_ent = None
             return None
         ids = self._input_ids
         bsz, seq_len = ids.shape
@@ -315,6 +321,7 @@ class CausalEntityRotary(nn.Module):
         with torch.no_grad():
             ent = self._detect_entities(ids)
             if not bool(ent.any()):
+                self.last_z_ent = None
                 return None
 
             emb = F.embedding(ids.clamp(0, self.vocab_size - 1), self._embedding[0].detach().float())
@@ -362,6 +369,7 @@ class CausalEntityRotary(nn.Module):
             den = den_c.view(bsz, n_chunks * C, 1)[:, :seq_len]
             has_ent = den.squeeze(-1) > 0
             z = num / den.clamp_min(1e-8)
+            self.last_z_ent = (z * has_ent.unsqueeze(-1).to(z.dtype)).to(dtype)
 
         angles = self.proj(self.norm(z))  # [B, T, head_dim // 2]
         return (angles * has_ent.unsqueeze(-1).to(angles.dtype)).to(dtype)
